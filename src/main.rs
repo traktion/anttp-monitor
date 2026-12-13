@@ -209,7 +209,11 @@ fn compute_durations(waiting_at: Option<u64>, running_at: Option<u64>, terminate
     // Waiting duration
     let waiting_str = match waiting_at.filter(|w| *w > 0) {
         Some(w) => {
-            let end = running_at.filter(|r| *r > 0).unwrap_or(now_ms);
+            // A command can finish without running, e.g. when it is aborted
+            let end = running_at
+                .filter(|r| *r > 0)
+                .or(terminated_at.filter(|t| *t > 0))
+                .unwrap_or(now_ms);
             let dur = end.saturating_sub(w);
             format_duration_ms(dur)
         }
@@ -522,6 +526,14 @@ mod tests {
         assert_eq!(w, "10.000");
         assert_eq!(r, "10.000");
         assert_eq!(c, "20.000");
+    }
+
+    #[test]
+    fn test_waiting_stops_when_command_finishes_without_running() {
+        let (w, r, f) = compute_durations(Some(10_000), None, Some(12_500), 60_000);
+        assert_eq!(w, "2.500");
+        assert_eq!(r, "-");
+        assert_eq!(f, "47.500");
     }
 
     fn command(id: &str, state: &str) -> Command {

@@ -1,0 +1,40 @@
+As an AntTP operator
+I want to find failed commands easily, and for the monitor to stay on the command I selected
+So that I can see what went wrong and follow a command without losing it
+
+Background:
+- AntTP reports commands as `FAILED`, but the monitor has no filter for them. They only appear under **All**, and the time since they failed is in a column called `Completed/Aborted`.
+- The selection is a row number, so it moves to a different command when commands are added to or leave the list.
+- The details window shows a copy of the command from when it was opened, so its state never changes.
+
+Given there are failed commands
+When `f` is pressed
+Then only failed commands are shown
+
+Given a command is selected
+When the list changes
+Then the same command stays selected
+
+Given the selected command leaves the list, e.g. it completes while the default filter is on
+When the list is refreshed
+Then the nearest row is selected, or nothing if the list is empty
+
+Given the details window is open
+When the command changes
+Then the window shows the change, including its new state and any error
+
+Given the details window is open
+When the command is no longer reported by AntTP
+Then the window keeps the last known details, and says that it is no longer listed
+
+Implementation notes:
+- Keep the ID of the selected command, and work out its row from that on each refresh.
+- Find the command for the details window by ID in the full list, not the filtered one, so that it stays open when the command moves to another state.
+- Rename the `Completed/Aborted` column and details label to `Finished`.
+- AntTP currently puts the reason for a failure in the `error` property, which the details window already shows.
+- Update the keyboard commands and features in the README.
+- Increment the patch version in `Cargo.toml`, and save a copy of this issue to `/spec`, named as the existing ones are.
+- Add unit tests for the failed filter, and for the selection and details when commands are added, change state and disappear.
+
+This doesn't depend on any AntTP changes. #12 builds on it to show the new command states.
+

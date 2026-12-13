@@ -5,8 +5,9 @@ AntTP Monitor is a terminal-based application (TUI) used to monitor the status o
 ## Features
 
 - Real-time monitoring of AntTP commands.
-- Filtering commands by state (Waiting, Running, Completed, Aborted).
-- Detailed view for individual commands, including properties.
+- Filtering commands by state (Waiting, Running, Completed, Aborted, Failed).
+- The selection stays on the same command as the list changes.
+- Detailed view for individual commands, including properties and any error, which updates while it is open.
 - Performance metrics such as waiting and running durations.
 
 ## Connection
@@ -37,6 +38,7 @@ The following keyboard commands are available within the application:
 | `r`                            | Filter: **Running** commands |
 | `c`                            | Filter: **Completed** commands |
 | `b`                            | Filter: **Aborted** commands |
+| `f`                            | Filter: **Failed** commands |
 | `a`                            | Filter: **All** commands |
 
 ## Screenshots

@@ -1,0 +1,37 @@
+As an AntTP operator
+I want AntTP Monitor to show when it can't reach AntTP, and to reconnect by itself
+So that I don't mistake a lost connection for an empty or unchanged command list
+
+Background:
+- `main` connects once at startup and ignores any error. If AntTP isn't running at that moment, the list stays empty until the monitor is restarted.
+- `run_app` ignores errors from `refresh_commands`. If AntTP stops later, the last list stays on screen as if it were current, and its running times keep counting up.
+- The refresh is awaited in the same loop that draws the screen and reads keys, with no timeout. If AntTP is slow to answer, the monitor freezes and even `q` doesn't work.
+
+Given AntTP is not running
+When the monitor is started
+Then it shows that it can't connect, with the address and the reason, and keeps trying
+
+Given the monitor can't connect
+When AntTP becomes available
+Then the monitor connects and shows the commands, without being restarted
+
+Given the monitor is connected
+When a refresh fails
+Then the error and the time of the last successful refresh are shown
+And the last known commands stay on screen, clearly marked as out of date
+
+Given AntTP is slow or not answering
+When a key is pressed
+Then the monitor still responds
+
+Implementation notes:
+- Show the connection status in the title or a status line.
+- Run the refresh in a background task that sends its results to the drawing loop, with only one refresh at a time.
+- Set timeouts for connecting and for each request. tonic's `connect_lazy` may be simpler than keeping an optional client, as it connects when first used and reconnects after a failure.
+- Wait a little longer between attempts while AntTP is unavailable, up to a few seconds.
+- Stop the running times counting up while the list is out of date.
+- Increment the patch version in `Cargo.toml`, and save a copy of this issue to `/spec`, named as the existing ones are.
+- Add unit tests for the connection states, including starting without AntTP, losing the connection and recovering.
+
+This doesn't depend on any AntTP changes.
+

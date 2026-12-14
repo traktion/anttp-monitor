@@ -9,10 +9,13 @@ AntTP Monitor is a terminal-based application (TUI) used to monitor the status o
 - The selection stays on the same command as the list changes.
 - Detailed view for individual commands, including properties and any error, which updates while it is open.
 - Performance metrics such as waiting and running durations.
+- Shows the connection status, and reconnects to AntTP automatically.
 
 ## Connection
 
 The application connects to a local AntTP instance via gRPC. By default, it attempts to connect to `http://localhost:18887`. Ensure your AntTP instance is running and accessible at this address.
+
+The connection status is shown on the bottom line. If AntTP can't be reached, the reason is shown and the monitor keeps trying, so it doesn't need to be restarted. If the connection is lost, the last known commands stay on screen, marked as `OUT OF DATE` with the time of the last successful refresh, and their running times stop until the monitor reconnects.
 
 ## Usage
 

@@ -1,7 +1,7 @@
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{Local, TimeZone, Utc};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
     execute,
@@ -14,7 +14,8 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
     Frame, Terminal,
 };
-use tonic::transport::Channel;
+use tokio::sync::mpsc;
+use tonic::transport::{Channel, Endpoint};
 
 pub mod command {
     tonic::include_proto!("command");
@@ -22,6 +23,21 @@ pub mod command {
 
 use command::command_service_client::CommandServiceClient;
 use command::{Command, GetCommandsRequest};
+
+const ANTTP_ADDRESS: &str = "http://localhost:18887";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// The limit on a whole refresh, including connecting.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The command list, or the reason it couldn't be refreshed.
+type RefreshResult = Result<Vec<Command>, String>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectionState {
+    Connecting,
+    Connected,
+    Disconnected { error: String },
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FilterMode {
@@ -55,20 +71,20 @@ struct App {
     selected_id: Option<String>,
     filter_mode: FilterMode,
     details: Option<CommandDetails>,
-    client: Option<CommandServiceClient<Channel>>,
-    last_tick: Instant,
+    connection: ConnectionState,
+    last_refresh_ms: Option<u64>,
 }
 
 impl App {
-    fn new(client: Option<CommandServiceClient<Channel>>) -> App {
+    fn new() -> App {
         App {
             commands: Vec::new(),
             table_state: TableState::default(),
             selected_id: None,
             filter_mode: FilterMode::Default,
             details: None,
-            client,
-            last_tick: Instant::now(),
+            connection: ConnectionState::Connecting,
+            last_refresh_ms: None,
         }
     }
 
@@ -153,9 +169,10 @@ impl App {
 
     fn open_details(&mut self, now_ms: u64) {
         let Some(id) = &self.selected_id else { return };
+        let last_seen_ms = self.as_of_ms(now_ms);
         self.details = self.commands.iter().find(|c| c.id == *id).map(|c| CommandDetails {
             command: c.clone(),
-            last_seen_ms: now_ms,
+            last_seen_ms,
             listed: true,
         });
     }
@@ -178,18 +195,113 @@ impl App {
         }
     }
 
-    async fn refresh_commands(&mut self) -> Result<()> {
-        if let Some(client) = &mut self.client {
-            let request = tonic::Request::new(GetCommandsRequest {});
-            let response = client.get_commands(request).await?;
-            self.apply_commands(response.into_inner().commands, current_time_ms());
+    /// Updates the list and connection state. If the refresh failed, the last known commands stay.
+    fn apply_refresh(&mut self, result: RefreshResult, now_ms: u64) {
+        match result {
+            Ok(commands) => {
+                self.connection = ConnectionState::Connected;
+                self.last_refresh_ms = Some(now_ms);
+                self.apply_commands(commands, now_ms);
+            }
+            Err(error) => self.connection = ConnectionState::Disconnected { error },
         }
-        Ok(())
+    }
+
+    fn is_out_of_date(&self) -> bool {
+        self.last_refresh_ms.is_some() && self.connection != ConnectionState::Connected
+    }
+
+    /// The time to measure durations against, which stops while the list is out of date.
+    fn as_of_ms(&self, now_ms: u64) -> u64 {
+        match self.last_refresh_ms {
+            Some(last_refresh_ms) if self.is_out_of_date() => last_refresh_ms,
+            _ => now_ms,
+        }
+    }
+
+    fn status_line(&self) -> Paragraph<'static> {
+        let (text, color) = match (&self.connection, self.last_refresh_ms) {
+            (ConnectionState::Connecting, _) => {
+                (format!("Connecting to {ANTTP_ADDRESS}..."), Color::Yellow)
+            }
+            (ConnectionState::Connected, _) => {
+                (format!("Connected to {ANTTP_ADDRESS}"), Color::Green)
+            }
+            (ConnectionState::Disconnected { error }, None) => {
+                (format!("Can't connect to {ANTTP_ADDRESS}: {error} - retrying"), Color::Red)
+            }
+            (ConnectionState::Disconnected { error }, Some(last_refresh_ms)) => (
+                format!(
+                    "OUT OF DATE - last refreshed {}: {error} - retrying",
+                    format_local_time(last_refresh_ms),
+                ),
+                Color::Red,
+            ),
+        };
+        Paragraph::new(format!(" {text}")).style(Style::default().fg(color))
+    }
+}
+
+async fn fetch_commands(
+    client: &mut CommandServiceClient<Channel>,
+    request_timeout: Duration,
+) -> RefreshResult {
+    let request = client.get_commands(GetCommandsRequest {});
+    match tokio::time::timeout(request_timeout, request).await {
+        Ok(Ok(response)) => Ok(response.into_inner().commands),
+        Ok(Err(status)) => Err(describe_error(&status)),
+        Err(_) => Err(format!("no answer within {}s", request_timeout.as_secs_f32())),
+    }
+}
+
+/// The underlying cause of an error, as tonic's own message is often just "transport error".
+fn describe_error(status: &tonic::Status) -> String {
+    let mut cause = std::error::Error::source(status);
+    while let Some(source) = cause.and_then(|c| c.source()) {
+        cause = Some(source);
+    }
+    match cause {
+        Some(cause) => cause.to_string(),
+        None if status.message().is_empty() => status.code().to_string(),
+        None => status.message().to_string(),
+    }
+}
+
+/// The wait before the next refresh, which gets longer after each consecutive failure.
+fn refresh_delay(failures: u32) -> Duration {
+    Duration::from_secs(match failures {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        _ => 5,
+    })
+}
+
+/// Refreshes the commands, one request at a time, until the receiver is dropped.
+async fn refresh_loop(endpoint: Endpoint, results: mpsc::Sender<RefreshResult>) {
+    // Connects when first used, and again after the connection is lost
+    let channel = endpoint.connect_timeout(CONNECT_TIMEOUT).connect_lazy();
+    let mut client = CommandServiceClient::new(channel);
+    let mut failures = 0u32;
+    loop {
+        let result = fetch_commands(&mut client, REQUEST_TIMEOUT).await;
+        failures = if result.is_ok() { 0 } else { failures.saturating_add(1) };
+        if results.send(result).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(refresh_delay(failures)).await;
     }
 }
 
 fn current_time_ms() -> u64 {
     Utc::now().timestamp_millis() as u64
+}
+
+fn format_local_time(ms: u64) -> String {
+    match Local.timestamp_millis_opt(ms as i64).single() {
+        Some(time) => time.format("%H:%M:%S").to_string(),
+        None => "-".to_string(),
+    }
 }
 
 fn format_id(id: &str) -> String {
@@ -252,10 +364,11 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     // create app and run it
-    let client = CommandServiceClient::connect("http://localhost:18887").await.ok();
-    let mut app = App::new(client);
+    let (sender, mut results) = mpsc::channel(1);
+    tokio::spawn(refresh_loop(Endpoint::from_static(ANTTP_ADDRESS), sender));
+    let mut app = App::new();
 
-    let res = run_app(&mut terminal, &mut app).await;
+    let res = run_app(&mut terminal, &mut app, &mut results);
 
     // restore terminal
     disable_raw_mode()?;
@@ -273,12 +386,15 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
-    let tick_rate = Duration::from_millis(1000);
+fn run_app<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    results: &mut mpsc::Receiver<RefreshResult>,
+) -> io::Result<()> {
     loop {
-        if app.last_tick.elapsed() >= tick_rate {
-            let _ = app.refresh_commands().await;
-            app.last_tick = Instant::now();
+        // Never waits for AntTP, so that keys are always handled
+        while let Ok(result) = results.try_recv() {
+            app.apply_refresh(result, current_time_ms());
         }
 
         terminal.draw(|f| ui(f, app))?;
@@ -317,7 +433,7 @@ async fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::R
 fn ui(f: &mut Frame, app: &mut App) {
     let rects = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0)].as_ref())
+        .constraints([Constraint::Min(0), Constraint::Length(1)].as_ref())
         .split(f.area());
 
     let selected_style = Style::default().add_modifier(Modifier::REVERSED);
@@ -331,13 +447,14 @@ fn ui(f: &mut Frame, app: &mut App) {
         .bottom_margin(1);
 
     let filtered = app.filtered_commands();
-    let now_ms = current_time_ms();
+    let as_of_ms = app.as_of_ms(current_time_ms());
+    let out_of_date = app.is_out_of_date();
     let rows: Vec<Row> = filtered.iter().map(|item| {
         let (wait_str, run_str, finished_str) = compute_durations(
             if item.waiting_at > 0 { Some(item.waiting_at) } else { None },
             item.running_at,
             item.terminated_at,
-            now_ms,
+            as_of_ms,
         );
         let cells = vec![
             Cell::from(format_id(&item.id)),
@@ -347,7 +464,12 @@ fn ui(f: &mut Frame, app: &mut App) {
             Cell::from(run_str),
             Cell::from(finished_str),
         ];
-        Row::new(cells).height(1)
+        let style = if out_of_date {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default()
+        };
+        Row::new(cells).height(1).style(style)
     }).collect();
 
     let t = Table::new(
@@ -363,7 +485,7 @@ fn ui(f: &mut Frame, app: &mut App) {
     )
     .header(header)
     .block(Block::default().borders(Borders::ALL).title(format!(
-        " AntTP Monitor - Mode: {} ",
+        " AntTP Monitor - Mode: {}{} ",
         match app.filter_mode {
             FilterMode::Default => "Default (W/R)",
             FilterMode::Waiting => "Waiting",
@@ -372,12 +494,14 @@ fn ui(f: &mut Frame, app: &mut App) {
             FilterMode::Aborted => "Aborted",
             FilterMode::Failed => "Failed",
             FilterMode::All => "All",
-        }
+        },
+        if out_of_date { " - OUT OF DATE" } else { "" },
     )))
     .row_highlight_style(selected_style)
     .highlight_symbol(">> ");
 
     f.render_stateful_widget(t, rects[0], &mut app.table_state);
+    f.render_widget(app.status_line(), rects[1]);
 
     if let Some(details) = &app.details {
         let cmd = &details.command;
@@ -421,7 +545,7 @@ fn ui(f: &mut Frame, app: &mut App) {
             if cmd.waiting_at > 0 { Some(cmd.waiting_at) } else { None },
             cmd.running_at,
             cmd.terminated_at,
-            details.as_of_ms(now_ms),
+            details.as_of_ms(as_of_ms),
         );
         f.render_widget(
             Paragraph::new(format!("Waiting: {} s", wait_str)),
@@ -547,7 +671,7 @@ mod tests {
     }
 
     fn app_with(filter_mode: FilterMode, commands: Vec<Command>) -> App {
-        let mut app = App::new(None);
+        let mut app = App::new();
         app.filter_mode = filter_mode;
         app.apply_commands(commands, 1_000);
         app
@@ -687,5 +811,140 @@ mod tests {
         let screen = render(&mut app);
         assert!(screen.contains("State: RUNNING"));
         assert!(!screen.contains("No longer listed"));
+    }
+
+    #[test]
+    fn test_starting_without_anttp_then_connecting() {
+        let mut app = App::new();
+        assert!(render(&mut app).contains("Connecting to http://localhost:18887"));
+
+        app.apply_refresh(Err("Connection refused".to_string()), 1_000);
+        let screen = render(&mut app);
+        assert!(screen.contains("Can't connect to http://localhost:18887: Connection refused - retrying"));
+        assert!(!screen.contains("OUT OF DATE")); // there is no list to be out of date
+
+        app.apply_refresh(Ok(vec![command("a", "RUNNING")]), 2_000);
+        let screen = render(&mut app);
+        assert!(screen.contains("Connected to http://localhost:18887"));
+        assert!(screen.contains("name-a"));
+    }
+
+    #[test]
+    fn test_losing_connection_keeps_commands_and_stops_times_until_recovery() {
+        let mut app = App::new();
+        app.apply_refresh(Ok(vec![command("a", "WAITING"), command("b", "WAITING")]), 3_500);
+        app.select_row(1);
+        assert_eq!(app.as_of_ms(9_000), 9_000);
+
+        app.apply_refresh(Err("Connection refused".to_string()), 5_000);
+        app.apply_refresh(Err("no answer within 5s".to_string()), 7_000);
+        assert_selected(&app, Some("b"), Some(1));
+        assert_eq!(app.as_of_ms(9_000), 3_500);
+        let screen = render(&mut app);
+        assert!(screen.contains("Mode: Default (W/R) - OUT OF DATE"));
+        assert!(screen.contains(&format!(
+            "OUT OF DATE - last refreshed {}: no answer within 5s - retrying",
+            format_local_time(3_500),
+        )));
+        assert!(screen.contains("name-a"));
+        assert!(screen.contains("2.500")); // waiting time when last refreshed
+
+        // Details opened while out of date are also as of the last refresh
+        app.open_details(9_000);
+        assert_eq!(app.details.as_ref().unwrap().last_seen_ms, 3_500);
+        assert!(render(&mut app).contains("Waiting: 2.500 s"));
+
+        app.apply_refresh(Ok(vec![command("b", "RUNNING")]), 10_000);
+        assert_selected(&app, Some("b"), Some(0));
+        assert_eq!(app.as_of_ms(11_000), 11_000);
+        let screen = render(&mut app);
+        assert!(screen.contains("Connected to"));
+        assert!(screen.contains("State: RUNNING"));
+        assert!(!screen.contains("OUT OF DATE"));
+    }
+
+    #[test]
+    fn test_refresh_delay_increases_to_a_limit() {
+        let delays: Vec<u64> = (0..6).map(|f| refresh_delay(f).as_secs()).collect();
+        assert_eq!(delays, [1, 1, 2, 4, 5, 5]);
+        assert_eq!(refresh_delay(u32::MAX).as_secs(), 5);
+    }
+
+    struct TestService;
+
+    #[tonic::async_trait]
+    impl command::command_service_server::CommandService for TestService {
+        async fn get_commands(
+            &self,
+            _: tonic::Request<GetCommandsRequest>,
+        ) -> Result<tonic::Response<command::CommandList>, tonic::Status> {
+            Ok(tonic::Response::new(command::CommandList { commands: vec![command("a", "RUNNING")] }))
+        }
+    }
+
+    /// Serves commands until the returned sender is used, which closes the connections.
+    fn start_server(
+        address: std::net::SocketAddr,
+    ) -> (tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let service = command::command_service_server::CommandServiceServer::new(TestService);
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_shutdown(address, async { let _ = stopped.await; })
+                .await
+                .unwrap();
+        });
+        (stop, server)
+    }
+
+    async fn next_result(
+        results: &mut mpsc::Receiver<RefreshResult>,
+        wanted: fn(&RefreshResult) -> bool,
+    ) -> RefreshResult {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let result = results.recv().await.unwrap();
+                if wanted(&result) {
+                    return result;
+                }
+            }
+        })
+        .await
+        .expect("no matching refresh result")
+    }
+
+    #[tokio::test]
+    async fn test_refresh_loop_connects_and_reconnects() {
+        // Finds a free port, which nothing listens on once the listener is dropped
+        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
+        let (sender, mut results) = mpsc::channel(1);
+        tokio::spawn(refresh_loop(endpoint, sender));
+
+        let error = results.recv().await.unwrap().unwrap_err();
+        assert!(error.to_lowercase().contains("refused"), "unexpected error: {error}");
+
+        let (stop, server) = start_server(address);
+        let commands = next_result(&mut results, Result::is_ok).await.unwrap();
+        assert_eq!(commands[0].id, "a");
+
+        stop.send(()).unwrap();
+        server.await.unwrap();
+        next_result(&mut results, Result::is_err).await.unwrap_err();
+
+        let _server = start_server(address);
+        next_result(&mut results, Result::is_ok).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_refresh_times_out_when_anttp_does_not_answer() {
+        // Connections are made, but never answered
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let channel = Endpoint::from_shared(format!("http://{address}")).unwrap().connect_lazy();
+        let mut client = CommandServiceClient::new(channel);
+        let error = fetch_commands(&mut client, Duration::from_millis(200)).await.unwrap_err();
+        assert_eq!(error, "no answer within 0.2s");
     }
 }

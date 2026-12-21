@@ -1,0 +1,86 @@
+As an AntTP operator
+I want AntTP Monitor to show the new command states and details
+So that I can see from the terminal which queue each command is in, what it is doing, and why it is blocked, retrying or failed
+
+Given a command has a stage
+When the command list is shown
+Then its queue, state and stage are shown, with its attempt number if it has been retried
+
+Given a command is blocked, retrying or failed
+When the command list is shown
+Then it stands out from healthy commands
+
+Given a command is selected
+When its details are opened
+Then all of the new details below are shown, and keep updating while the window is open
+
+Given there are more commands than fit in one response
+When the list is shown
+Then the number shown and the total are displayed, and the rest can be reached by scrolling
+
+## Depends on
+
+- traktion/AntTP#298 adds the new fields, limits and filters, including to gRPC, which the monitor uses. It needs to be done first, as it also removes `properties` and limits the list to 100 commands by default.
+
+- #14 adds the failed filter, and keeps the selection and details window on the same command. It is best done first, as this builds on it.
+
+#13 (connection errors) is separate and can be done at any time.
+
+The fields below are as proposed in traktion/AntTP#298, so check them against the final `proto/command.proto`.
+
+## Command list
+
+| Column | Contents |
+|---|---|
+| ID, Name | As now |
+| Queue | Type, and lane number where it has one (e.g. `KEYED 2`) |
+| State | State and stage (e.g. `RUNNING / PAYING`) |
+| Attempt | e.g. `3/6`, once a command has been retried |
+| Progress | Chunks stored, out of the total (e.g. `41/53`) |
+| Waiting, Running, Finished | As now |
+
+- Colour by state, e.g. red for failed, yellow for blocked, retrying or checking a payment. Don't rely on colour alone, as the stage text says the same.
+- Mark commands restored from disk.
+- Hide the less important columns on narrow terminals.
+
+## Command details
+
+- **Queue:** type and lane
+- **Stage**, and when the command last changed
+- **Blocked by:** the IDs of the commands it is waiting for
+- **Retries:** attempt number, and a countdown to the next one
+- **Error:** kind, message and time. Explain `UNRESOLVED`: the write was paid for, or may have been, and is kept on disk to be tried again
+- **Restored:** whether it was resumed from disk after a restart
+- **Payload:** address, target, size and chunk count, in place of `properties`
+- **Progress**, and the payment batch
+
+Show only what applies to the command, and let long errors and addresses wrap or scroll.
+
+## Filters
+
+- Keep the same filters, including **Failed** from #14.
+- Have AntTP do the filtering, rather than fetching every command. Otherwise, waiting commands could be missed when newer ones fill the first page.
+
+## Notes
+
+- Update `proto/command.proto` from AntTP's copy.
+- Show unknown states and stages as they are, so that the monitor copes with ones added later (e.g. `CANCELLED` in traktion/AntTP#299).
+- The list may only hold one page, so fetch the command in the details window by ID rather than relying on it being in the list.
+- A queue summary, using the queue list in traktion/AntTP#298, would be a useful follow-up.
+
+## Implementation notes
+
+- Increment the patch version in `Cargo.toml`.
+- Save a copy of this issue to `/spec`, named as the existing ones are.
+- Update the README's features, keyboard commands and screenshot.
+- Add unit tests for the new formatting, filters and paging.
+
+## Done when
+
+- The list shows the queue, stage, attempts and progress of each command.
+- Blocked, retrying and failed commands are easy to spot.
+- The details window shows every new field that applies, and stays up to date.
+- Every matching command can be reached when there is more than one page.
+- The monitor works against an AntTP build that includes traktion/AntTP#298.
+
+

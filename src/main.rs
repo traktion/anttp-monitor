@@ -121,8 +121,8 @@ struct Page {
 enum DetailsResult {
     Found(Box<Command>),
     NotFound,
-    /// It couldn't be fetched, so the last known details are kept.
-    Failed,
+    /// It couldn't be fetched, so the last known details are kept, as of when they were fetched.
+    Failed(String),
 }
 
 /// AntTP's answer to a query, or the reason it couldn't be refreshed.
@@ -130,7 +130,7 @@ enum DetailsResult {
 struct Refresh {
     query: Query,
     page: Result<Page, String>,
-    /// Only set when the query has a command for the details window.
+    /// Only set when the query has a command for the details window, and the page was fetched.
     details: Option<DetailsResult>,
 }
 
@@ -141,6 +141,7 @@ enum PendingRow {
     Last,
     /// The selected command if it is on the page, or else the first row.
     Selected,
+    Row(usize),
 }
 
 /// The command shown in the details window, as last reported by AntTP.
@@ -148,12 +149,23 @@ struct CommandDetails {
     command: Command,
     last_seen_ms: u64,
     listed: bool,
+    /// Why the command couldn't be fetched again, while the list could.
+    refresh_error: Option<String>,
 }
 
 impl CommandDetails {
-    /// The time to measure durations against, which stops once the command is no longer listed.
+    fn new(command: Command, last_seen_ms: u64) -> CommandDetails {
+        CommandDetails { command, last_seen_ms, listed: true, refresh_error: None }
+    }
+
+    fn is_current(&self) -> bool {
+        self.listed && self.refresh_error.is_none()
+    }
+
+    /// The time to measure durations against, which stops once the command is no longer listed,
+    /// or can't be fetched.
     fn as_of_ms(&self, now_ms: u64) -> u64 {
-        if self.listed { now_ms } else { self.last_seen_ms }
+        if self.is_current() { now_ms } else { self.last_seen_ms }
     }
 }
 
@@ -162,8 +174,10 @@ struct App {
     commands: Vec<Command>,
     /// How many commands match the filter, or `None` until AntTP has answered for it.
     total: Option<u64>,
-    /// The position of the page in the filtered list.
+    /// The position of the page shown in the filtered list.
     offset: u32,
+    /// The position of the page being fetched, which is shown once it arrives.
+    requested_offset: u32,
     pending_row: Option<PendingRow>,
     /// The selected row, which is derived from `selected_id` whenever the list changes.
     table_state: TableState,
@@ -181,6 +195,7 @@ impl App {
             commands: Vec::new(),
             total: None,
             offset: 0,
+            requested_offset: 0,
             pending_row: None,
             table_state: TableState::default(),
             selected_id: None,
@@ -195,7 +210,7 @@ impl App {
     fn query(&self) -> Query {
         Query {
             filter: self.filter_mode,
-            offset: self.offset,
+            offset: self.requested_offset,
             details_id: self.details.as_ref().map(|details| details.command.id.clone()),
         }
     }
@@ -225,6 +240,7 @@ impl App {
             PendingRow::Last => self.select_row(usize::MAX),
             PendingRow::Selected if self.selected_id.is_some() => self.sync_selection(0),
             PendingRow::Selected => self.select_row(0),
+            PendingRow::Row(row) => self.select_row(row),
         }
     }
 
@@ -233,6 +249,7 @@ impl App {
     fn set_filter(&mut self, filter_mode: FilterMode) {
         self.filter_mode = filter_mode;
         self.offset = 0;
+        self.requested_offset = 0;
         self.total = None;
         // Shows the matching commands that are already known until AntTP answers
         self.commands.retain(|c| filter_mode.matches(c));
@@ -248,21 +265,27 @@ impl App {
         self.total.is_some_and(|total| u64::from(self.offset) + u64::from(PAGE_SIZE) < total)
     }
 
-    /// Fetches the page at `offset`, selecting `row` once it has arrived.
+    /// Fetches the page at `offset`, selecting `row` once it has arrived. Pages are counted from
+    /// the one shown, rather than one still being fetched.
     fn go_to_page(&mut self, offset: u32, row: PendingRow) {
+        self.requested_offset = offset;
         if offset == self.offset {
+            self.pending_row = None;
             self.select_pending(row);
         } else {
-            self.offset = offset;
             self.pending_row = Some(row);
         }
+    }
+
+    fn is_loading_page(&self) -> bool {
+        self.requested_offset != self.offset
     }
 
     /// Moves down a row, onto the next page at the end of this one, and back to the start at the
     /// end of the list.
     fn next(&mut self) {
         match self.table_state.selected() {
-            Some(i) if i + 1 < self.commands.len() => self.select_row(i + 1),
+            Some(i) if i + 1 < self.commands.len() => self.go_to_page(self.offset, PendingRow::Row(i + 1)),
             None => self.select_row(0),
             Some(_) if self.has_next_page() => self.go_to_page(self.offset + PAGE_SIZE, PendingRow::First),
             Some(_) => self.go_to_page(0, PendingRow::First),
@@ -273,7 +296,7 @@ impl App {
     /// list at the start.
     fn previous(&mut self) {
         match self.table_state.selected() {
-            Some(i) if i > 0 => self.select_row(i - 1),
+            Some(i) if i > 0 => self.go_to_page(self.offset, PendingRow::Row(i - 1)),
             None => self.select_row(0),
             Some(_) if self.offset > 0 => {
                 self.go_to_page(self.offset.saturating_sub(PAGE_SIZE), PendingRow::Last)
@@ -299,7 +322,7 @@ impl App {
         let Some(command) = self.table_state.selected().and_then(|row| self.commands.get(row)) else {
             return;
         };
-        self.details = Some(CommandDetails { command: command.clone(), last_seen_ms, listed: true });
+        self.details = Some(CommandDetails::new(command.clone(), last_seen_ms));
         self.details_scroll = 0;
     }
 
@@ -307,11 +330,12 @@ impl App {
     /// command.
     fn apply_page(&mut self, page: Page) {
         self.total = Some(page.total);
-        if page.commands.is_empty() && self.offset > 0 {
+        if page.commands.is_empty() && self.requested_offset > 0 {
             // The list has shrunk, so this page is now past the end
             self.go_to_page(last_page_offset(page.total), PendingRow::Last);
             return;
         }
+        self.offset = self.requested_offset;
         self.commands = page.commands;
         match self.pending_row.take() {
             Some(row) => self.select_pending(row),
@@ -326,7 +350,7 @@ impl App {
             Ok(page) => {
                 self.connection = ConnectionState::Connected;
                 self.last_refresh_ms = Some(now_ms);
-                if refresh.query.filter == self.filter_mode && refresh.query.offset == self.offset {
+                if refresh.query.filter == self.filter_mode && refresh.query.offset == self.requested_offset {
                     self.apply_page(page);
                 }
             }
@@ -337,13 +361,12 @@ impl App {
             && refresh.query.details_id.as_ref() == Some(&details.command.id)
         {
             match result {
-                DetailsResult::Found(command) => {
-                    details.command = *command;
-                    details.last_seen_ms = now_ms;
-                    details.listed = true;
+                DetailsResult::Found(command) => *details = CommandDetails::new(*command, now_ms),
+                DetailsResult::NotFound => {
+                    details.listed = false;
+                    details.refresh_error = None;
                 }
-                DetailsResult::NotFound => details.listed = false,
-                DetailsResult::Failed => {}
+                DetailsResult::Failed(error) => details.refresh_error = Some(error),
             }
         }
     }
@@ -364,14 +387,18 @@ impl App {
     fn page_summary(&self) -> Option<String> {
         let total = self.total?;
         let offset = u64::from(self.offset);
-        Some(if self.pending_row.is_some() && self.pending_row != Some(PendingRow::Selected) {
-            let end = (offset + u64::from(PAGE_SIZE)).min(total);
-            format!("loading {}-{end} of {total}", offset + 1)
-        } else if self.commands.is_empty() {
+        let mut summary = if self.commands.is_empty() {
             format!("0 of {total}")
         } else {
             format!("{}-{} of {total}", offset + 1, offset + self.commands.len() as u64)
-        })
+        };
+        // While out of date, the status line says why the page hasn't arrived
+        if self.is_loading_page() && !self.is_out_of_date() {
+            let requested = u64::from(self.requested_offset);
+            let end = (requested + u64::from(PAGE_SIZE)).min(total);
+            summary.push_str(&format!(" - loading {}-{end}", requested + 1));
+        }
+        Some(summary)
     }
 
     fn title(&self) -> String {
@@ -439,14 +466,15 @@ async fn fetch(
         .map(|list| Page { commands: list.items, total: list.total })
         .map_err(|status| describe_error(&status));
     let details = match &query.details_id {
+        // The connection error is shown for the whole monitor instead
+        _ if page.is_err() => None,
         None => None,
-        Some(_) if page.is_err() => Some(DetailsResult::Failed),
         Some(id) => {
             let request = client.get_command(GetCommandRequest { id: id.clone() });
             Some(match with_timeout(request, request_timeout).await {
                 Ok(command) => DetailsResult::Found(Box::new(command)),
                 Err(status) if status.code() == tonic::Code::NotFound => DetailsResult::NotFound,
-                Err(_) => DetailsResult::Failed,
+                Err(status) => DetailsResult::Failed(describe_error(&status)),
             })
         }
     };
@@ -770,11 +798,16 @@ fn details_lines(details: &CommandDetails, now_ms: u64) -> Vec<Line<'static>> {
     };
     let mut lines = Vec::new();
 
-    if !details.listed {
-        lines.push(Line::styled(
-            "No longer listed by AntTP - showing last known details",
-            Style::default().fg(Color::Yellow),
-        ));
+    let notice = match &details.refresh_error {
+        Some(error) => Some(format!(
+            "Can't refresh this command: {error} - showing details from {}",
+            format_local_time(details.last_seen_ms),
+        )),
+        None if !details.listed => Some("No longer listed by AntTP - showing last known details".to_string()),
+        None => None,
+    };
+    if let Some(notice) = notice {
+        lines.push(Line::styled(notice, Style::default().fg(Color::Yellow)));
         lines.push(Line::default());
     }
     lines.push(field("ID", command.id.clone()));
@@ -992,20 +1025,21 @@ fn ui(f: &mut Frame, app: &mut App) {
     f.render_widget(app.status_line(), rects[1]);
 
     if let Some(details) = &app.details {
-        let lines = details_lines(details, as_of_ms);
-        app.details_scroll = app.details_scroll.min(lines.len().saturating_sub(1) as u16);
         let block = Block::default()
             .title(" Command Details ")
             .title_bottom(" ↑/↓ PgUp/PgDn scroll - Enter close ")
             .borders(Borders::ALL)
             .style(Style::default().bg(Color::Black));
         let area = centered_rect(70, 70, f.area());
+        let inner = block.inner(area);
+        let paragraph = Paragraph::new(details_lines(details, as_of_ms)).wrap(Wrap { trim: false });
+        // Scrolls by rows once wrapped, stopping when the last row is at the bottom
+        let rows = paragraph.line_count(inner.width);
+        let max_scroll = rows.saturating_sub(usize::from(inner.height));
+        app.details_scroll = app.details_scroll.min(max_scroll.try_into().unwrap_or(u16::MAX));
         f.render_widget(Clear, area); //this clears out the background
-        let paragraph = Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false })
-            .scroll((app.details_scroll, 0));
-        f.render_widget(paragraph, area);
+        f.render_widget(block, area);
+        f.render_widget(paragraph.scroll((app.details_scroll, 0)), inner);
     }
 }
 
@@ -1135,8 +1169,7 @@ mod tests {
 
     fn fail(app: &mut App, error: &str, now_ms: u64) {
         let query = app.query();
-        let details = query.details_id.as_ref().map(|_| DetailsResult::Failed);
-        app.apply_refresh(Refresh { query, page: Err(error.to_string()), details }, now_ms);
+        app.apply_refresh(Refresh { query, page: Err(error.to_string()), details: None }, now_ms);
     }
 
     fn app_with(filter_mode: FilterMode, all: &[Command]) -> App {
@@ -1156,7 +1189,11 @@ mod tests {
     }
 
     fn render_width(app: &mut App, width: u16) -> String {
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 40)).unwrap();
+        render_size(app, width, 40)
+    }
+
+    fn render_size(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| ui(f, app)).unwrap();
         terminal.backend().to_string()
     }
@@ -1312,7 +1349,7 @@ mod tests {
         app.select_row(99);
         app.next();
         assert_eq!(app.query().offset, 100);
-        assert!(render(&mut app).contains("loading 101-200 of 250"));
+        assert!(render(&mut app).contains("1-100 of 250 - loading 101-200"));
         apply(&mut app, &all, 2_000);
         assert_selected(&app, Some("c100"), Some(0));
         assert!(render(&mut app).contains("101-200 of 250"));
@@ -1357,9 +1394,41 @@ mod tests {
 
         let fewer = many(150);
         apply(&mut app, &fewer, 3_000);
-        assert_eq!(app.offset, 100);
+        assert_eq!((app.offset, app.query().offset), (200, 100));
         apply(&mut app, &fewer, 4_000);
+        assert_eq!(app.offset, 100);
         assert_selected(&app, Some("c149"), Some(49));
+    }
+
+    #[test]
+    fn test_page_shown_is_kept_until_the_requested_one_arrives() {
+        let all = many(250);
+        let mut app = app_with(FilterMode::All, &all);
+        app.select_row(0);
+        app.next_page();
+        fail(&mut app, "Connection refused", 2_000);
+
+        // The title describes the rows shown, and moves are counted from them
+        let screen = render(&mut app);
+        assert!(screen.contains("Mode: All - 1-100 of 250 - OUT OF DATE"));
+        assert!(!screen.contains("loading"));
+        app.previous();
+        assert_eq!(app.query().offset, 200); // the end of the list, rather than page 1 again
+        app.next_page();
+        assert_eq!(app.query().offset, 100); // the page after the one shown
+
+        // A page that arrives late is dropped once another has been asked for
+        let late = answer(&app, &all);
+        app.previous();
+        app.apply_refresh(late, 3_000);
+        assert_eq!((app.offset, app.query().offset), (0, 200));
+        assert_selected(&app, Some("c000"), Some(0));
+
+        // Going back to the page shown cancels the one being fetched
+        app.select_row(1);
+        app.previous();
+        assert_eq!((app.query().offset, app.pending_row), (0, None));
+        assert_selected(&app, Some("c000"), Some(0));
     }
 
     #[test]
@@ -1549,21 +1618,71 @@ mod tests {
         handle_key(&mut app, KeyCode::PageDown, 1_000);
         handle_key(&mut app, KeyCode::Up, 1_000);
         assert_eq!(app.details_scroll, DETAILS_PAGE_LINES - 1);
-        let screen = render_width(&mut app, 100);
+        let screen = render_size(&mut app, 100, 20);
+        assert_eq!(app.details_scroll, DETAILS_PAGE_LINES - 1);
         assert!(!screen.contains("ID: 2170abcdef"));
+        handle_key(&mut app, KeyCode::Home, 1_000);
+        assert!(render_size(&mut app, 100, 20).contains("ID: 2170abcdef"));
 
-        // Scrolling stops at the last line, and q doesn't quit while the details are open
-        for _ in 0..10 {
-            handle_key(&mut app, KeyCode::PageDown, 1_000);
-        }
-        render(&mut app);
-        let lines = details_lines(app.details.as_ref().unwrap(), 1_000).len() as u16;
-        assert_eq!(app.details_scroll, lines - 1);
+        // q doesn't quit while the details are open
         assert!(handle_key(&mut app, KeyCode::Char('q'), 1_000));
 
         handle_key(&mut app, KeyCode::Esc, 1_000);
         assert_eq!(app.query().details_id, None);
         assert!(!handle_key(&mut app, KeyCode::Char('q'), 1_000));
+    }
+
+    #[test]
+    fn test_details_scroll_to_the_end_of_a_long_wrapped_error() {
+        let mut long = busy_command();
+        let words: Vec<String> = (0..400).map(|i| format!("word{i}")).collect();
+        long.error.as_mut().unwrap().message = format!("{} END-OF-ERROR", words.join(" "));
+        let mut app = app_with(FilterMode::Default, &[long]);
+        app.select_row(0);
+        app.open_details(1_000);
+
+        // Far more rows than lines, as the error wraps
+        for _ in 0..100 {
+            handle_key(&mut app, KeyCode::PageDown, 1_000);
+        }
+        let screen = render_width(&mut app, 100);
+        let lines = details_lines(app.details.as_ref().unwrap(), 1_000).len() as u16;
+        assert!(app.details_scroll > lines, "scroll {} stopped at the line count", app.details_scroll);
+        assert!(screen.contains("END-OF-ERROR"));
+        assert!(screen.contains("Chunks: 53")); // the last row is at the bottom
+        let last_row = screen.lines().position(|l| l.contains("Chunks: 53")).unwrap();
+        assert!(screen.lines().nth(last_row + 1).unwrap().contains("Enter close"));
+
+        // and it doesn't scroll past it
+        handle_key(&mut app, KeyCode::Down, 1_000);
+        assert_eq!(render_width(&mut app, 100), screen);
+    }
+
+    #[test]
+    fn test_details_marked_out_of_date_when_they_cannot_be_refreshed() {
+        let all = [command("a", CommandState::Waiting)];
+        let mut app = app_with(FilterMode::Default, &all);
+        app.select_row(0);
+        app.open_details(1_000);
+        apply(&mut app, &all, 3_500);
+
+        // The list is refreshed, but the command isn't
+        let query = app.query();
+        let page = Page { commands: all.to_vec(), total: 1 };
+        let details = Some(DetailsResult::Failed("no answer within 5s".to_string()));
+        app.apply_refresh(Refresh { query, page: Ok(page), details }, 9_000);
+        let screen = render(&mut app);
+        assert!(screen.contains(&format!(
+            "Can't refresh this command: no answer within 5s - showing details from {}",
+            format_local_time(3_500),
+        )));
+        assert!(screen.contains("Waiting: 2.500 s")); // stopped when last fetched
+        assert!(!screen.contains("OUT OF DATE")); // the list itself is current
+
+        apply(&mut app, &[command("a", CommandState::Running)], 10_000);
+        let screen = render(&mut app);
+        assert!(screen.contains("State: RUNNING"));
+        assert!(!screen.contains("Can't refresh"));
     }
 
     #[test]
@@ -1817,6 +1936,6 @@ mod tests {
         let query = Query { filter: FilterMode::Default, offset: 0, details_id: Some("a".to_string()) };
         let refresh = fetch(&mut client, &query, Duration::from_millis(200)).await;
         assert_eq!(refresh.page.unwrap_err(), "no answer within 0.2s");
-        assert_eq!(refresh.details, Some(DetailsResult::Failed));
+        assert_eq!(refresh.details, None); // not fetched, as the list couldn't be
     }
 }
